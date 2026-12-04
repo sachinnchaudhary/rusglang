@@ -1,0 +1,50 @@
+[package]
+name = "rusglang"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+
+# Single root crate laid out per notes.txt: lib.rs at the repo root,
+# with engine/, cache/, utils/ (later models/, distributed/) as modules.
+[lib]
+path = "lib.rs"
+
+[workspace]
+resolver = "3"
+members = [".", "kernels", "sunlight-sys"]
+
+[dependencies]
+kernels = {path = "kernels"}
+sunlight-sys = { path = "sunlight-sys" }
+safetensors = "0.4"
+memmap2 = "0.9"
+half = "2"
+anyhow = "1"
+serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
+
+[[bin]]
+name = "rusglang-server"
+path = "server.rs"
+
+[[example]]
+name = "example"
+path = "examples/example.rs"
+
+[[example]]
+name = "multiturn"
+path = "examples/multiturn.rs"
+
+[[bench]]
+name = "offline"
+path = "benchmarks/offline.rs"
+harness = false
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
+[profile.dev]
+opt-level = 1
