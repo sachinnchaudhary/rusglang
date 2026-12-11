@@ -221,13 +221,17 @@ pub trait KvManager {
     }
     /// Once per scheduler step, before scheduling (SunLight: drain daemon notes).
     fn poll(&mut self) {}
+    /// Tokens of cached KV evicted for room so far (native; see EngineStats).
+    fn pressure_evicted(&self) -> u64 {
+        0
+    }
     /// Debug check while idle.
     fn check_integrity(&self) -> Result<(), String> {
         Ok(())
     }
 }
 
-impl<P: PrefixCache> KvManager for CacheManager<P> {
+impl<P: PrefixCache + Default> KvManager for CacheManager<P> {
     fn available_size(&self) -> usize {
         CacheManager::available_size(self)
     }
@@ -252,34 +256,95 @@ impl<P: PrefixCache> KvManager for CacheManager<P> {
     fn check_integrity(&self) -> Result<(), String> {
         CacheManager::check_integrity(self)
     }
+    fn pressure_evicted(&self) -> u64 {
+        self.pressure_evicted
+    }
+    /// RUSGLANG_STALE_KV=drop: KV computed under the old weights is never
+    /// matched again. The prefix tree of the old weights is retired (no new
+    /// matches or sessions use it) and a fresh one serves from now on, so every
+    /// session's next turn recomputes its context under the new weights.
+    /// Requests running right now finish their current turn on the KV they
+    /// have (in their retired tree), which is freed as they finish.
+    /// Returns the tokens of old KV freed at once (the rest: as requests end).
+    /// Default (keep): one tree, nothing dropped.
+    fn set_weight_version(&mut self, _version: u64) -> anyhow::Result<usize> {
+        if std::env::var("RUSGLANG_STALE_KV").as_deref() != Ok("drop") {
+            return Ok(0);
+        }
+        self.epoch += 1;
+        self.trees.push((self.epoch, P::default(), 0));
+        Ok(self.collect_retired())
+    }
 }
+
+/// Handles carry the generation of the tree they point into in their top bits.
+const GEN_SHIFT: u32 = 48;
 
 pub struct CacheManager<P: PrefixCache> {
     slots: SlotAllocator,
-    prefix: P,
+    /// (epoch, prefix tree, handles locked into it); the last one is
+    /// current, earlier ones are retired (RUSGLANG_STALE_KV=drop) and live
+    /// only while running requests still hold handles into them
+    trees: Vec<(u64, P, usize)>,
+    epoch: u64,
+    /// tokens of current-weights KV evicted for room (memory pressure)
+    pressure_evicted: u64,
 }
 
-impl<P: PrefixCache> CacheManager<P> {
+impl<P: PrefixCache + Default> CacheManager<P> {
     pub fn new(num_slots: usize, prefix: P) -> Self {
         Self {
             slots: SlotAllocator::new(num_slots),
-            prefix,
+            trees: vec![(0, prefix, 0)],
+            epoch: 0,
+            pressure_evicted: 0,
         }
     }
+    fn current(&mut self) -> &mut P {
+        &mut self.trees.last_mut().expect("there is always a current tree").1
+    }
+    fn tag(&self, h: CacheHandle) -> CacheHandle {
+        CacheHandle { id: h.id | (self.epoch << GEN_SHIFT), cached_len: h.cached_len }
+    }
+    /// The tree a handle points into, and the handle as that tree knows it.
+    fn route(&self, h: CacheHandle) -> (usize, CacheHandle) {
+        let epoch = h.id >> GEN_SHIFT;
+        let i = self.trees.iter().position(|(g, _, _)| *g == epoch).expect("handle into a tree that is gone");
+        (i, CacheHandle { id: h.id & ((1 << GEN_SHIFT) - 1), cached_len: h.cached_len })
+    }
+    /// Free every retired tree's unused KV; drop retired trees left empty.
+    fn collect_retired(&mut self) -> usize {
+        let last = self.trees.len() - 1;
+        let mut freed = Vec::new();
+        for (_, t, _) in &mut self.trees[..last] {
+            let n = t.evictable_size();
+            freed.extend(t.evict(n));
+        }
+        self.slots.free(&freed);
+        let cur = self.epoch;
+        self.trees.retain(|(g, t, refs)| *g == cur || *refs > 0 || t.total_size() > 0);
+        freed.len()
+    }
     pub fn available_size(&self) -> usize {
-        self.prefix.evictable_size() + self.slots.free_len()
+        self.trees.iter().map(|(_, t, _)| t.evictable_size()).sum::<usize>() + self.slots.free_len()
     }
     pub fn match_req(&mut self, input_ids: &[u32]) -> CacheHandle {
-        self.prefix.match_prefix(&input_ids[..input_ids.len() - 1])
+        let h = self.current().match_prefix(&input_ids[..input_ids.len() - 1]);
+        self.tag(h)
     }
     pub fn lock(&mut self, handle: CacheHandle) {
-        self.prefix.lock(handle);
+        let (i, h) = self.route(handle);
+        self.trees[i].1.lock(h);
+        self.trees[i].2 += 1;
     }
     pub fn unlock(&mut self, handle: CacheHandle) {
-        self.prefix.unlock(handle);
+        let (i, h) = self.route(handle);
+        self.trees[i].1.unlock(h);
+        self.trees[i].2 -= 1;
     }
     pub fn slots(&self, handle: CacheHandle) -> Vec<SlotId> {
-        self.prefix.slots(handle)
+        let (i, h) = self.route(handle);
+        self.trees[i].1.slots(h)
     }
     /// Slots for every request's new positions [cached_len, device_len).
     /// First the rest of its current last page (if it is part-full), then whole
@@ -312,8 +377,9 @@ impl<P: PrefixCache> CacheManager<P> {
         }
         debug_assert!(pages.next().is_none());
     }
-    /// Put the request's whole pages into the prefix tree. The part-full last
-    /// page (positions [aligned, cached_len)) stays owned by the request; it is
+    /// Put the request's whole pages into the prefix tree its KV came from
+    /// (a retired one if the weights changed since). The part-full last page
+    /// (positions [aligned, cached_len)) stays owned by the request; it is
     /// freed here once the request is finished.
     pub fn cache_req(&mut self, req: &mut Req, table: &mut TableManager, finished: bool) {
         let n = req.cached_len;
@@ -322,59 +388,72 @@ impl<P: PrefixCache> CacheManager<P> {
         let slots: Vec<SlotId> = row[..aligned].to_vec();
         let tail: Vec<SlotId> = row[aligned..n].to_vec();
 
-        let old = req.cache_handle;
+        let tagged_old = req.cache_handle;
+        let (i, old) = self.route(tagged_old);
+        let epoch = self.trees[i].0;
+        let tree = &mut self.trees[i].1;
         let InsertResult {
             already_cached,
             handle: new,
-        } = self.prefix.insert_prefix(&req.input_ids[..aligned], &slots);
+        } = tree.insert_prefix(&req.input_ids[..aligned], &slots);
         let dup = &slots[old.cached_len..already_cached];
 
         if finished {
-          self.prefix.unlock(old);
-          self.free(&tail);
+          tree.unlock(old);
+          self.trees[i].2 -= 1;
+          self.slots.free(&tail);
         } else {
            if !dup.is_empty() {
-            let canonical = self.prefix.slots(new);
+            let canonical = tree.slots(new);
             table.set_slots(
                 req.table_idx,
                 old.cached_len,
                 &canonical[old.cached_len..already_cached],
             );
            }
-           self.prefix.lock(new);
-           self.prefix.unlock(old);
-           req.cache_handle = new;
+           tree.lock(new);
+           tree.unlock(old);
+           req.cache_handle = CacheHandle { id: new.id | (epoch << GEN_SHIFT), cached_len: new.cached_len };
         }
-        self.free(dup);
+        self.slots.free(dup);
+        if finished && epoch != self.epoch {
+            self.collect_retired(); // its retired tree's KV: nobody can match it
+        }
     }
     pub fn check_integrity(&self) -> Result<(), String> {
-        self.prefix.check()?;
-        let total = self.slots.free_len() + self.prefix.total_size();
+        let mut in_trees = 0;
+        for (_, t, _) in &self.trees {
+            t.check()?;
+            if t.evictable_size() != t.total_size() {
+                return Err("something in the tree is still locked while idle".into());
+            }
+            in_trees += t.total_size();
+        }
+        let total = self.slots.free_len() + in_trees;
         if total != self.slots.capacity() {
             return Err(format!(
                 "free ({}) + tree ({}) != num_slots ({})",
                 self.slots.free_len(),
-                self.prefix.total_size(),
+                in_trees,
                 self.slots.capacity()
             ));
-        }
-        if self.prefix.evictable_size() != self.prefix.total_size() {
-            return Err("something in the tree is still locked while idle".into());
         }
         Ok(())
     }
     /// `n` whole pages (page ids), evicting from the prefix tree if needed.
     fn allocate(&mut self, n: usize) -> Vec<u32> {
         if n > self.slots.free_pages() {
-            let evicted = self.prefix.evict((n - self.slots.free_pages()) * PAGE_SIZE);
+            self.collect_retired();
+        }
+        if n > self.slots.free_pages() {
+            let need = (n - self.slots.free_pages()) * PAGE_SIZE;
+            let evicted = self.current().evict(need);
+            self.pressure_evicted += evicted.len() as u64;
             self.slots.free(&evicted);
         }
         self.slots
             .alloc_pages(n)
             .expect("out of KV pages: admission control should have prevented this")
-    }
-    fn free(&mut self, slots: &[SlotId]) {
-        self.slots.free(slots);
     }
 }
 
@@ -801,6 +880,7 @@ impl<K: KvManager, R: Runner, I: SchedulerIo> Scheduler<K, R, I> {
             st.resume_kv_tokens = self.prefill.resume_kv_tokens;
             st.recompute_tokens = self.prefill.recompute_tokens;
             st.group_prefix_tokens = self.prefill.group_prefix_tokens;
+            st.pressure_evicted_tokens = self.cache.pressure_evicted();
             st.parked = self.parked.len() as u64;
             let _ = tx.send(st);
         }
@@ -947,6 +1027,3 @@ impl<K: KvManager, R: Runner, I: SchedulerIo> Scheduler<K, R, I> {
    self.table.free(req.table_idx);
 }
 }
-
-
-

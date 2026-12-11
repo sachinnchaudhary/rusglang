@@ -1,4 +1,24 @@
-notes.txt
+# Rust build output
 /target
+
+# vendored CUDA C++ core libraries (fetched separately, not a tracked submodule)
 /third_party/cccl
+
+# Python
 __pycache__/
+*.py[cod]
+.venv/
+
+# benchmark / run outputs
+*.jsonl
+
+# local scratch notes
+notes.txt
+modal_run.py  
+
+# editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+

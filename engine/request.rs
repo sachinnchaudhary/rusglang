@@ -263,7 +263,8 @@ pub struct WeightUpdate {
     pub bytes: u64,
     /// map + copy + sync, seconds
     pub secs: f64,
-    /// sessions whose KV crossed max_staleness (SunLight)
+    /// SunLight: sessions whose KV crossed max_staleness. Native with
+    /// RUSGLANG_STALE_KV=drop: tokens of KV dropped.
     pub stale_sessions: usize,
 }
 
@@ -289,6 +290,9 @@ pub struct EngineStats {
     /// shared pages instead of prefilling them again (prefill saved)
     pub groups: u64,
     pub group_prefix_tokens: u64,
+    /// native: cached KV of the current weights evicted for room (memory
+    /// pressure). 0 = every recompute came from weight updates (stale KV)
+    pub pressure_evicted_tokens: u64,
 }
 
 /// A parked session as one engine holds it: everything it has said and heard,
